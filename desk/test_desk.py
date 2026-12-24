@@ -110,3 +110,47 @@ def test_only_a_waiting_action_can_be_decided(tmp_path):
     with pytest.raises(ValueError):
         store.decide("nosuchcase", "anything", True)
     assert store.view(first["case_id"])["summary"]["executions"] == 0
+
+
+def test_over_http_refresh_reads_the_saved_case_and_a_second_approve_changes_nothing(tmp_path, monkeypatch):
+    """The same flow through the real web server: submit, approve, refresh, approve again."""
+    import json
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import HTTPServer
+
+    from desk import server
+
+    monkeypatch.setattr(server, "STORE", CaseStore(tmp_path / "cases.json"))
+    web = HTTPServer(("127.0.0.1", 0), server.Desk)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{web.server_port}"
+
+    def call(path, body=None):
+        request = urllib.request.Request(base + path, data=None if body is None else json.dumps(body).encode())
+        with urllib.request.urlopen(request) as reply:
+            return json.load(reply)
+
+    try:
+        first = call("/api/submit", {"customer_id": "nordvik-cold", "message": DISCOUNT_15})
+        key = first["pending"][0]["key"]
+        approved = call("/api/decide", {"case_id": first["case_id"], "key": key, "approved": True})
+        assert approved["summary"]["executions"] == 1
+
+        # Refresh = GET of the saved case, and the assistant must not run for it.
+        monkeypatch.setattr("desk.store.run_case", lambda case: (_ for _ in ()).throw(AssertionError("ran")))
+        refreshed = call("/api/case?id=" + first["case_id"])
+        assert refreshed["summary"] == approved["summary"]
+        assert fifteen_percents(refreshed) == [{"account": "nordvik-cold", "percent": 15.0}]
+
+        # Second click on Approve: the saved result comes back, nothing runs.
+        again = call("/api/decide", {"case_id": first["case_id"], "key": key, "approved": True})
+        assert again["duplicate"] is True
+        assert again["summary"] == approved["summary"]
+
+        with pytest.raises(urllib.error.HTTPError) as unknown:
+            call("/api/case?id=doesnotexist")
+        assert unknown.value.code == 404
+    finally:
+        web.shutdown()
